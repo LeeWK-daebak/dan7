@@ -1,0 +1,1956 @@
+"""
+==========================================================
+ 한국투자증권 KIS API 단타매매 자동화
+ - 대장주 스캐너 (거래대금 상위 + 등락률 + 거래량급증 + 정배열)
+ - 오전 단타 전략 (09:00~10:30 매수, 당일 청산 원칙)
+ - 목표가 +3%/+5% 분할 매도, 손절 -2%, 시간손절 10:30
+ - 모의투자 100만원 한도
+
+■ 실행 방법
+  python3 kis_danta.py scan        ← 대장주 스캔만 실행 (테스트)
+  python3 kis_danta.py run         ← 자동매매 시작 (장 시간 자동 진행)
+  python3 kis_danta.py buy         ← 수동 매수 (스캔 후 즉시 매수)
+  python3 kis_danta.py sell        ← 수동 전량 매도
+  python3 kis_danta.py monitor     ← 포지션 손익 체크 + 자동 매도
+  python3 kis_danta.py report      ← 당일 결과 출력
+  python3 kis_danta.py status      ← 현재 포지션 + 손익 현황
+  python3 kis_danta.py balance     ← 잔고 조회
+
+■ crontab 등록 (단계별 자동 실행)
+  0  8  * * 1-5  python3 /root/next/kis_danta.py scan
+  0  9  * * 1-5  python3 /root/next/kis_danta.py buy
+  */10 9-15 * * 1-5  python3 /root/next/kis_danta.py monitor
+  20 15 * * 1-5  python3 /root/next/kis_danta.py sell
+  35 15 * * 1-5  python3 /root/next/kis_danta.py report
+
+■ 패키지 설치
+  pip install requests pymysql --break-system-packages
+==========================================================
+"""
+
+import os
+import sys
+import json
+import time
+import smtplib
+import requests
+import traceback
+
+from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+try:
+    import pymysql
+    DB_AVAILABLE = True
+except ImportError:
+    DB_AVAILABLE = False
+
+
+# ============================================================
+# ★ 설정 — 기존 kis_config_live.json 그대로 사용
+# ============================================================
+CONFIG_FILE = "/root/next/kis_config_live.json"
+
+# 단타 전략 파라미터
+DANTA_BUDGET     = 10_000_000  # 총 운용 자금 1000만원
+MAX_PER_STOCK    = 2_000_000   # 종목당 최대 200만원 (5종목 × 200만 = 1000만)
+MAX_STOCKS       = 7           # 동시 보유 최대 7종목
+DAILY_LOSS_LIMIT = 9_150_000   # 일일 최대 손실 한도 915만원 (모의투자)
+
+TARGET_1         = 0.03       # 1차 목표가 +3%  → 50% 확정 매도
+TARGET_2         = 0.05       # 2차 목표가 +5%  → 나머지 전량 매도 (트레일링 미시작 시)
+TARGET_TRAIL     = 0.10       # 트레일링 시작점 +10% (1차 매도 후 급등주 추적)
+TARGET_UPLIMIT   = 0.29       # 상한가 근처 +29% → 즉시 전량 익절
+STOP_LOSS        = -0.02      # 손절가 -2%
+TRAILING_STOP    = -0.03      # 트레일링 스탑 -3% (고점 대비)
+TIME_STOP_HOUR   = 15         # 시간손절 기준 시 (15:10 장마감 직전)
+TIME_STOP_MIN    = 10         # 시간손절 기준 분
+
+# 스캐너 필터
+MIN_CHANGE_RATE  = 3.0        # 최소 등락률 +3%
+MIN_VOL_RATIO    = 3.0        # 거래량 전일 대비 최소 3배
+TOP_N            = 30         # 거래량 상위 N개 후보
+
+# 순환매매 설정
+SCAN_INTERVAL    = 300        # 상시 스캔 주기 300초 (5분)
+FORCE_SELL_HOUR  = 15         # 강제 청산 시각
+FORCE_SELL_MIN   = 20         # 15:20
+
+# 파일 경로
+DANTA_SCAN_FILE   = "/root/next/danta_scan.json"
+DANTA_ORDERS_FILE = "/root/next/danta_orders.json"
+DANTA_LOG_DIR     = "/root/next"  # 로그 저장 디렉토리
+
+# DB 설정 — kis_config_live.json 의 common 섹션에서 로드
+# (아래 값은 config 파일에 DB_* 키가 없을 경우의 기본값)
+DB_HOST     = "localhost"
+DB_PORT     = 3306
+DB_USER     = "root"
+DB_PASSWORD = ""
+DB_NAME     = "stock"
+
+NAVER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36")
+}
+KAKAO_MSG_API   = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
+KAKAO_TOKEN_URL = "https://kauth.kakao.com/oauth/token"
+
+
+# ============================================================
+# 설정 로드 (기존 kis_auto_trade_777.py 와 동일 구조)
+# ============================================================
+def load_config(config_file: str = CONFIG_FILE) -> dict:
+    if not os.path.exists(config_file):
+        print(f"[오류] 설정 파일 없음: {config_file}")
+        sys.exit(1)
+    with open(config_file, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    mode   = raw.get("MODE", "paper")
+    cfg    = raw.get(mode, {})
+    common = raw.get("common", {})
+    merged = {**common, **cfg}
+    merged["MODE"] = mode
+    print(f"  [설정] MODE={mode} | 계좌={merged.get('ACCOUNT_NO','')} | "
+          f"단타예산={DANTA_BUDGET:,}원")
+    return merged
+
+
+CONFIG = load_config()
+
+# DANTA_BUDGET은 config의 MAX_BUDGET과 무관하게 고정
+# (kis_auto_trade_777.py의 MAX_BUDGET과 혼용 방지)
+# 변경하려면 이 파일 상단의 DANTA_BUDGET 값을 직접 수정하세요
+
+# DB 설정을 config 파일에서 덮어쓰기
+DB_HOST     = CONFIG.get("DB_HOST",     DB_HOST)
+DB_PORT     = int(CONFIG.get("DB_PORT", DB_PORT))
+DB_USER     = CONFIG.get("DB_USER",     DB_USER)
+DB_PASSWORD = CONFIG.get("DB_PASSWORD", DB_PASSWORD)
+DB_NAME     = CONFIG.get("DB_NAME",     DB_NAME)
+
+
+# ============================================================
+# 로그 (기존과 동일)
+# ============================================================
+def log(msg: str):
+    ts       = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line     = f"[{ts}] {msg}"
+    print(line)
+    # 날짜별 로그 파일 (예: danta.20260613.log)
+    log_date = datetime.now().strftime("%Y%m%d")
+    log_file = f"{DANTA_LOG_DIR}/danta.{log_date}.log"
+    with open(log_file, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+# ============================================================
+# DB 초기화 및 유틸
+# ============================================================
+def get_db():
+    return pymysql.connect(
+        host=DB_HOST, port=DB_PORT,
+        user=DB_USER, password=DB_PASSWORD,
+        database=DB_NAME, charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor
+    )
+
+
+def init_db():
+    if not DB_AVAILABLE:
+        log("  [경고] pymysql 미설치 — DB 기능 비활성화")
+        return
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS danta_trades (
+                    id          INT AUTO_INCREMENT PRIMARY KEY,
+                    trade_date  DATE        NOT NULL,
+                    ticker      VARCHAR(10) NOT NULL,
+                    stock_name  VARCHAR(50),
+                    side        ENUM('BUY','SELL') NOT NULL,
+                    price       INT         NOT NULL,
+                    qty         INT         NOT NULL,
+                    amount      BIGINT      NOT NULL,
+                    fee         INT         DEFAULT 0,
+                    tax         INT         DEFAULT 0,
+                    pnl         INT         DEFAULT 0,
+                    pnl_rate    FLOAT       DEFAULT 0,
+                    reason      VARCHAR(100),
+                    created_at  DATETIME    DEFAULT CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS danta_daily_pnl (
+                    id           INT AUTO_INCREMENT PRIMARY KEY,
+                    trade_date   DATE   NOT NULL UNIQUE,
+                    total_trades INT    DEFAULT 0,
+                    win_trades   INT    DEFAULT 0,
+                    loss_trades  INT    DEFAULT 0,
+                    total_pnl    INT    DEFAULT 0,
+                    win_rate     FLOAT  DEFAULT 0,
+                    updated_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+                                          ON UPDATE CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """)
+        conn.commit()
+        conn.close()
+        log("  ✅ DB 테이블 초기화 완료 (danta_trades, danta_daily_pnl)")
+    except Exception as e:
+        log(f"  [경고] DB 초기화 실패 (DB 없이 계속 실행): {e}")
+
+
+def save_trade_db(trade_date, ticker, name, side, price, qty,
+                  fee=0, tax=0, pnl=0, pnl_rate=0.0, reason=""):
+    if not DB_AVAILABLE:
+        return
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO danta_trades
+                  (trade_date, ticker, stock_name, side, price, qty, amount,
+                   fee, tax, pnl, pnl_rate, reason)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (trade_date, ticker, name, side, price, qty, price * qty,
+                  fee, tax, pnl, pnl_rate, reason))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log(f"  [경고] DB 저장 실패: {e}")
+
+
+def update_daily_pnl_db(trade_date):
+    if not DB_AVAILABLE:
+        return
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT COUNT(*) AS t,
+                       SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS w,
+                       SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) AS l,
+                       SUM(pnl) AS p
+                FROM danta_trades
+                WHERE trade_date=%s AND side='SELL'
+            """, (trade_date,))
+            r    = cur.fetchone()
+            t    = r["t"] or 0
+            w    = r["w"] or 0
+            l    = r["l"] or 0
+            p    = r["p"] or 0
+            rate = (w / t * 100) if t > 0 else 0
+            cur.execute("""
+                INSERT INTO danta_daily_pnl
+                  (trade_date, total_trades, win_trades, loss_trades, total_pnl, win_rate)
+                VALUES (%s,%s,%s,%s,%s,%s)
+                ON DUPLICATE KEY UPDATE
+                  total_trades=%s, win_trades=%s, loss_trades=%s,
+                  total_pnl=%s, win_rate=%s
+            """, (trade_date, t, w, l, p, rate, t, w, l, p, rate))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log(f"  [경고] DB 일별 손익 업데이트 실패: {e}")
+
+
+# ============================================================
+# 주문 파일 (danta_orders.json)
+# ============================================================
+def load_orders() -> dict:
+    if os.path.exists(DANTA_ORDERS_FILE):
+        with open(DANTA_ORDERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        today = datetime.now().strftime("%Y-%m-%d")
+        if data.get("date") == today:
+            return data
+        else:
+            # 날짜가 다르면 traded_tickers/blacklist 초기화 (새 날 새 시작)
+            print(f"  📅 새로운 매매일 — traded_tickers/blacklist 초기화")
+    return {}
+
+
+def save_orders(data: dict):
+    with open(DANTA_ORDERS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+# ============================================================
+# KIS API — 토큰 (기존과 동일)
+# ============================================================
+def get_kis_token() -> str:
+    token_file = CONFIG["KIS_TOKEN_FILE"]
+    if os.path.exists(token_file):
+        with open(token_file, "r", encoding="utf-8") as f:
+            t = json.load(f)
+        if time.time() < t.get("expires_at", 0) - 600:
+            return t["access_token"]
+    log("  KIS Access Token 발급 중...")
+    try:
+        resp = requests.post(
+            f"{CONFIG['BASE_URL']}/oauth2/tokenP",
+            headers={"Content-Type": "application/json"},
+            json={
+                "grant_type": "client_credentials",
+                "appkey"    : CONFIG["APP_KEY"],
+                "appsecret" : CONFIG["APP_SECRET"],
+            }, timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        token_data = {
+            "access_token": data["access_token"],
+            "expires_at"  : time.time() + int(data.get("expires_in", 86400)),
+        }
+        with open(token_file, "w", encoding="utf-8") as f:
+            json.dump(token_data, f, ensure_ascii=False, indent=2)
+        log("  ✅ KIS Token 발급 완료")
+        return token_data["access_token"]
+    except Exception as e:
+        log(f"  [오류] KIS Token 발급 실패: {e}")
+        return ""
+
+
+def kis_headers(tr_id: str) -> dict:
+    return {
+        "Content-Type"  : "application/json",
+        "authorization" : f"Bearer {get_kis_token()}",
+        "appkey"        : CONFIG["APP_KEY"],
+        "appsecret"     : CONFIG["APP_SECRET"],
+        "tr_id"         : tr_id,
+        "custtype"      : "P",
+    }
+
+
+# ============================================================
+# KIS API — 현재가 / 시가 (기존과 동일)
+# ============================================================
+def get_price(ticker: str) -> int:
+    try:
+        url  = (f"https://polling.finance.naver.com/api/realtime"
+                f"/domestic/stock/{ticker}")
+        resp = requests.get(url, headers=NAVER_HEADERS, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        item = data.get("datas", [{}])[0]
+        price = item.get("closePriceRaw")
+        if price is not None:
+            return int(str(price).replace(",", "").strip())
+    except Exception as e:
+        log(f"  [{ticker}] 현재가 조회 실패: {e}")
+    return 0
+
+
+def get_prev_close(ticker: str) -> int:
+    """
+    전일 종가 조회 (상한가 기준 계산용)
+    Naver polling API의 referencePrice 또는 basePrice 필드 사용
+    """
+    try:
+        url  = (f"https://polling.finance.naver.com/api/realtime"
+                f"/domestic/stock/{ticker}")
+        resp = requests.get(url, headers=NAVER_HEADERS, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        item = data.get("datas", [{}])[0]
+        # 전일 종가 필드 순서대로 시도
+        for field in ["referencePrice", "basePrice",
+                      "referencePriceRaw", "basePriceRaw",
+                      "prevClosePrice", "yesterdayPrice"]:
+            val = item.get(field)
+            if val is not None:
+                v = int(str(val).replace(",", "").strip())
+                if v > 0:
+                    return v
+    except Exception as e:
+        log(f"  [{ticker}] 전일 종가 조회 실패: {e}")
+    return 0
+
+
+def get_open_price(ticker: str) -> int:
+    try:
+        url  = (f"https://polling.finance.naver.com/api/realtime"
+                f"/domestic/stock/{ticker}")
+        resp = requests.get(url, headers=NAVER_HEADERS, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        item = data.get("datas", [{}])[0]
+        open_p = item.get("openPriceRaw")
+        if open_p is not None:
+            v = int(str(open_p).replace(",", "").strip())
+            return v if v > 0 else get_price(ticker)
+    except Exception as e:
+        log(f"  [{ticker}] 시가 조회 실패: {e}")
+    return get_price(ticker)
+
+
+def get_stock_name(ticker: str) -> str:
+    try:
+        url  = (f"https://polling.finance.naver.com/api/realtime"
+                f"/domestic/stock/{ticker}")
+        resp = requests.get(url, headers=NAVER_HEADERS, timeout=10)
+        return resp.json()["datas"][0].get("stockName", ticker)
+    except Exception:
+        return ticker
+
+
+# ============================================================
+# KIS API — 잔고 (기존과 동일)
+# ============================================================
+def _call_balance_api() -> dict:
+    resp = requests.get(
+        f"{CONFIG['BASE_URL']}/uapi/domestic-stock/v1/trading/inquire-balance",
+        headers=kis_headers("VTTC8434R"),
+        params={
+            "CANO"                  : CONFIG["ACCOUNT_NO"],
+            "ACNT_PRDT_CD"          : CONFIG["ACCOUNT_PD"],
+            "AFHR_FLPR_YN"          : "N",
+            "OFL_YN"                : "",
+            "INQR_DVSN"             : "02",
+            "UNPR_DVSN"             : "01",
+            "FUND_STTL_ICLD_YN"     : "N",
+            "FNCG_AMT_AUTO_RDPT_YN" : "N",
+            "PRCS_DVSN"             : "01",
+            "CTX_AREA_FK100"        : "",
+            "CTX_AREA_NK100"        : "",
+        }, timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_available_cash() -> int:
+    for attempt in range(1, 11):
+        try:
+            data = _call_balance_api()
+            if data.get("rt_cd") == "0":
+                o       = data.get("output2", [{}])[0]
+                d2_cash = int(o.get("dnca_tot_amt",  0))
+                nxdy    = int(o.get("nxdy_excc_amt", 0))
+                use     = nxdy if nxdy > 0 else d2_cash
+                log(f"  예수금(D+2): {use:,}원")
+                return use
+        except Exception as e:
+            if attempt < 10:
+                log(f"  예수금 조회 재시도 ({attempt}/10): {e}")
+                time.sleep(1)
+            else:
+                log(f"  [경고] 예수금 조회 10회 모두 실패: {e}")
+    return 0
+
+
+def get_balance(max_retry: int = 10) -> dict:
+    for attempt in range(1, max_retry + 1):
+        try:
+            data   = _call_balance_api()
+            result = {}
+            if data.get("rt_cd") == "0":
+                for item in data.get("output1", []):
+                    ticker = item.get("pdno", "")
+                    qty    = int(item.get("hldg_qty", 0))
+                    if ticker and qty > 0:
+                        result[ticker] = {
+                            "name"         : item.get("prdt_name", ticker),
+                            "qty"          : qty,
+                            "avg_price"    : int(float(item.get("pchs_avg_pric", 0))),
+                            "current_price": int(item.get("prpr", 0)),
+                            "eval_profit"  : int(item.get("evlu_pfls_amt", 0)),
+                        }
+            return result
+        except Exception as e:
+            if attempt < max_retry:
+                log(f"  잔고 조회 재시도 ({attempt}/{max_retry}): {e}")
+                time.sleep(1)
+            else:
+                log(f"  [오류] 잔고 조회 {max_retry}회 모두 실패: {e}")
+    return {}
+
+
+# ============================================================
+# KIS API — 주문 (기존과 동일)
+# ============================================================
+def place_order(ticker: str, qty: int, order_type: str) -> dict:
+    tr_id   = "VTTC0802U" if order_type == "buy" else "VTTC0801U"
+    payload = {
+        "CANO"         : CONFIG["ACCOUNT_NO"],
+        "ACNT_PRDT_CD" : CONFIG["ACCOUNT_PD"],
+        "PDNO"         : ticker,
+        "ORD_DVSN"     : "01",
+        "ORD_QTY"      : str(qty),
+        "ORD_UNPR"     : "0",
+    }
+    try:
+        resp = requests.post(
+            f"{CONFIG['BASE_URL']}/uapi/domestic-stock/v1/trading/order-cash",
+            headers=kis_headers(tr_id),
+            json=payload, timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("rt_cd") == "0":
+            order_no = data.get("output", {}).get("ODNO", "")
+            return {"success": True, "order_no": order_no,
+                    "msg": data.get("msg1", "")}
+        else:
+            return {"success": False, "order_no": "",
+                    "msg": data.get("msg1") or str(data)}
+    except requests.exceptions.HTTPError as e:
+        body = e.response.text[:200] if e.response else str(e)
+        return {"success": False, "order_no": "", "msg": f"{e} | {body}"}
+    except Exception as e:
+        return {"success": False, "order_no": "", "msg": str(e)}
+
+
+# ============================================================
+# 알림 (기존과 동일)
+# ============================================================
+def send_kakao_msg(text: str):
+    if not os.path.exists(CONFIG.get("TOKEN_FILE", "")):
+        return
+    with open(CONFIG["TOKEN_FILE"], "r", encoding="utf-8") as f:
+        tokens = json.load(f)
+    if time.time() > tokens.get("expires_at", 0) - 300:
+        try:
+            resp = requests.post(KAKAO_TOKEN_URL, data={
+                "grant_type"   : "refresh_token",
+                "client_id"    : CONFIG["KAKAO_REST_KEY"],
+                "refresh_token": tokens["refresh_token"],
+            }, timeout=10)
+            if resp.status_code == 200:
+                data = resp.json()
+                tokens["access_token"] = data["access_token"]
+                tokens["expires_at"]   = time.time() + data.get("expires_in", 21600)
+                if "refresh_token" in data:
+                    tokens["refresh_token"] = data["refresh_token"]
+                with open(CONFIG["TOKEN_FILE"], "w", encoding="utf-8") as f:
+                    json.dump(tokens, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            log(f"  [경고] 카카오 토큰 갱신 실패: {e}")
+    token = tokens.get("access_token", "")
+    if not token:
+        return
+    template = json.dumps({
+        "object_type" : "text",
+        "text"        : text,
+        "link"        : {"web_url": "https://finance.naver.com",
+                         "mobile_web_url": "https://finance.naver.com"},
+        "button_title": "네이버 금융",
+    }, ensure_ascii=False)
+    try:
+        resp = requests.post(
+            KAKAO_MSG_API,
+            headers={"Authorization": f"Bearer {token}",
+                     "Content-Type" : "application/x-www-form-urlencoded"},
+            data={"template_object": template}, timeout=10,
+        )
+        if resp.status_code == 200:
+            log("  ✅ 카카오톡 발송 완료")
+        else:
+            log(f"  [경고] 카카오 발송 실패: {resp.status_code}")
+    except Exception as e:
+        log(f"  [오류] 카카오 예외: {e}")
+
+
+# ============================================================
+# 대장주 스캐너
+# ============================================================
+class DantaScanner:
+    # ETF/레버리지/ETN 제외 키워드
+    ETF_KEYWORDS = [
+        "KODEX", "TIGER", "KBSTAR", "ARIRANG", "HANARO", "SOL", "RISE",
+        "KOSEF", "TIMEFOLIO", "ACE", "PLUS", "레버리지", "인버스", "ETN",
+        "선물", "채권", "커버드콜", "위클리",
+    ]
+
+    def is_etf(self, ticker: str, name: str) -> bool:
+        """ETF/ETN/레버리지 상품 여부 판단 (종목코드 or 종목명 기준)"""
+        # 종목코드가 숫자 6자리가 아니면 ETF (예: 0193T0)
+        if not ticker.isdigit():
+            return True
+        # 종목명에 ETF 키워드 포함
+        for kw in self.ETF_KEYWORDS:
+            if kw in name:
+                return True
+        return False
+
+    def fetch_naver_rank(self, market: str = "KOSPI") -> list:
+        import re
+        sosok = "0" if market == "KOSPI" else "1"
+        url   = f"https://finance.naver.com/sise/sise_quant.naver?sosok={sosok}"
+        candidates = []
+        etf_skipped = 0
+        try:
+            resp = requests.get(url, headers=NAVER_HEADERS, timeout=15)
+            resp.encoding = "euc-kr"
+            rows = re.findall(
+                r'code=(\w{6}).*?class="tltle">(.*?)</a>.*?'
+                r'class="number">([\d,]+)</td>.*?'
+                r'([-+]?\d+\.\d+)%.*?'
+                r'class="number">([\d,]+)</td>.*?'
+                r'class="number">([\d,]+)</td>',
+                resp.text, re.DOTALL
+            )
+            for row in rows[:TOP_N]:
+                try:
+                    ticker    = row[0].strip()
+                    name      = row[1].strip()
+                    price     = int(row[2].replace(",", ""))
+                    chg_rate  = float(row[3])
+                    volume    = int(row[4].replace(",", ""))
+                    trade_amt = int(row[5].replace(",", ""))
+
+                    # ETF/레버리지/ETN 제외
+                    if self.is_etf(ticker, name):
+                        etf_skipped += 1
+                        continue
+
+                    # 상한가 근처(+25% 이상)는 매수 후보에서 제외
+                    # (이미 너무 올라서 추가 상승 여력 없음)
+                    if chg_rate >= 25.0:
+                        continue
+
+                    if chg_rate >= MIN_CHANGE_RATE:
+                        candidates.append({
+                            "ticker"   : ticker,
+                            "name"     : name,
+                            "price"    : price,
+                            "chg_rate" : chg_rate,
+                            "volume"   : volume,
+                            "trade_amt": trade_amt,
+                            "market"   : market,
+                        })
+                except Exception:
+                    continue
+            if etf_skipped:
+                log(f"  ETF/레버리지/ETN {etf_skipped}개 제외")
+        except Exception as e:
+            log(f"  [경고] Naver {market} 순위 파싱 실패: {e}")
+        return candidates
+
+    def check_ma_alignment(self, ticker: str) -> bool:
+        import re
+        url = (f"https://fchart.stock.naver.com/sise.nhn"
+               f"?symbol={ticker}&timeframe=day&count=70&requestType=0")
+        try:
+            resp   = requests.get(url, headers=NAVER_HEADERS, timeout=10)
+            items  = re.findall(r'<item data="([^"]+)"', resp.text)
+            closes = []
+            for item in items:
+                parts = item.split("|")
+                if len(parts) >= 5:
+                    try:
+                        closes.append(float(parts[4]))
+                    except Exception:
+                        pass
+            if len(closes) < 60:
+                return False
+            ma5  = sum(closes[-5:])  / 5
+            ma20 = sum(closes[-20:]) / 20
+            ma60 = sum(closes[-60:]) / 60
+            return ma5 > ma20 > ma60
+        except Exception as e:
+            log(f"  [경고] 정배열 확인 실패 {ticker}: {e}")
+            return False
+
+    def check_volume_surge(self, ticker: str, today_vol: int) -> bool:
+        """
+        거래량 급증 확인
+        - fchart 일봉 최근 5일 평균 거래량 대비 오늘 거래량 비교
+        - 장 마감 후에는 fchart 마지막 봉이 오늘 데이터이므로
+          그 이전 평균과 비교
+        """
+        import re
+        url = (f"https://fchart.stock.naver.com/sise.nhn"
+               f"?symbol={ticker}&timeframe=day&count=10&requestType=0")
+        try:
+            resp  = requests.get(url, headers=NAVER_HEADERS, timeout=10)
+            items = re.findall(r'<item data="([^"]+)"', resp.text)
+            vols  = []
+            for item in items:
+                parts = item.split("|")
+                if len(parts) >= 6:
+                    try:
+                        v = int(parts[5])
+                        if v > 0:
+                            vols.append(v)
+                    except Exception:
+                        pass
+
+            if len(vols) < 3:
+                # 데이터 부족 시 Naver 순위 거래량 자체가 높으면 통과
+                return today_vol >= 500_000
+
+            # 최근 봉이 오늘 데이터인 경우: 직전 5일 평균과 비교
+            prev_avg = sum(vols[-6:-1]) / 5 if len(vols) >= 6 else sum(vols[:-1]) / len(vols[:-1])
+            # Naver 순위 거래량(today_vol)과 직전 평균 비교
+            ratio = today_vol / prev_avg if prev_avg > 0 else 0
+            surged = ratio >= MIN_VOL_RATIO
+            log(f"    거래량 비율: {ratio:.1f}배 (오늘:{today_vol:,} / 평균:{prev_avg:,.0f})")
+            return surged
+        except Exception as e:
+            log(f"  [경고] 거래량 확인 실패 {ticker}: {e}")
+            # 조회 실패 시 거래량 절댓값으로 판단 (100만주 이상이면 통과)
+            return today_vol >= 1_000_000
+
+    def scan(self) -> list:
+        log("\n" + "=" * 55)
+        log("  📡 대장주 스캔 시작")
+        log("=" * 55)
+
+        all_cands = []
+        for market in ["KOSPI", "KOSDAQ"]:
+            cands = self.fetch_naver_rank(market)
+            log(f"  {market} 1차 후보: {len(cands)}개 "
+                f"(ETF 제외 + 등락률 +{MIN_CHANGE_RATE}% 이상)")
+            all_cands.extend(cands)
+
+        final = []
+        for c in all_cands:
+            ticker = c["ticker"]
+            log(f"  검증: {ticker} {c['name']:15} +{c['chg_rate']}%")
+            vol_ok = self.check_volume_surge(ticker, c["volume"])
+            ma_ok  = self.check_ma_alignment(ticker)
+            time.sleep(0.3)
+
+            # 두 조건 모두 충족 → A등급
+            # 거래량 급증만 충족 → B등급 (정배열 아니어도 당일 강한 상승이면 허용)
+            # 정배열만 충족 → C등급
+            if vol_ok and ma_ok:
+                c["grade"] = "A"
+                final.append(c)
+                log(f"  ✅ [A등급] 최종 후보: {ticker} {c['name']} "
+                    f"(거래량급증✅ 정배열✅)")
+            elif vol_ok and not ma_ok:
+                c["grade"] = "B"
+                final.append(c)
+                log(f"  ✅ [B등급] 후보 추가: {ticker} {c['name']} "
+                    f"(거래량급증✅ 정배열❌)")
+            elif ma_ok and not vol_ok:
+                c["grade"] = "C"
+                final.append(c)
+                log(f"  ✅ [C등급] 후보 추가: {ticker} {c['name']} "
+                    f"(거래량급증❌ 정배열✅)")
+            else:
+                log(f"  ❌ 제외: {ticker} (거래량급증={vol_ok}, 정배열={ma_ok})")
+
+        # 등급 → 등락률 순 정렬 (A > B > C)
+        grade_order = {"A": 0, "B": 1, "C": 2}
+        final.sort(key=lambda x: (grade_order.get(x.get("grade","C"), 2),
+                                  -x["chg_rate"]))
+
+        log("")
+        log(f"  📋 최종 대장주 후보 {len(final)}개:")
+        for i, c in enumerate(final[:5], 1):
+            log(f"  {i}위: [{c.get('grade','?')}] {c['ticker']} "
+                f"{c['name']:15} +{c['chg_rate']}% | "
+                f"거래량 {c['volume']:,}")
+        log("=" * 55)
+
+        scan_data = {
+            "date"      : datetime.now().strftime("%Y-%m-%d"),
+            "scanned_at": datetime.now().strftime("%H:%M:%S"),
+            "candidates": final,
+        }
+        with open(DANTA_SCAN_FILE, "w", encoding="utf-8") as f:
+            json.dump(scan_data, f, ensure_ascii=False, indent=2)
+        log(f"  💾 스캔 결과 저장: {DANTA_SCAN_FILE}")
+        return final
+
+
+# ============================================================
+# 단타 매매 함수
+# ============================================================
+def load_scan() -> list:
+    if not os.path.exists(DANTA_SCAN_FILE):
+        return []
+    with open(DANTA_SCAN_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("date") == datetime.now().strftime("%Y-%m-%d"):
+        return data.get("candidates", [])
+    return []
+
+
+def do_scan():
+    scanner = DantaScanner()
+    scanner.scan()
+
+
+def do_buy():
+    log("\n" + "=" * 55)
+    log(f"  단타 매수 시작 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    orders = load_orders()
+    if orders.get("buy_done"):
+        log("  [경고] 오늘 이미 매수 완료 — 중복 실행 방지")
+        return
+
+    candidates = load_scan()
+    if not candidates:
+        log("  스캔 결과 없음 → 즉시 스캔 실행")
+        scanner = DantaScanner()
+        candidates = scanner.scan()
+
+    if not candidates:
+        log("  [오류] 후보 종목 없음 — 매수 중단")
+        return
+
+    token = get_kis_token()
+    if not token:
+        log("  [오류] KIS 토큰 없음 — 매수 중단")
+        return
+
+    available = get_available_cash()
+    if available <= 0:
+        log("  [오류] 예수금 조회 실패 — 매수 중단")
+        return
+
+    budget = min(available, DANTA_BUDGET)
+    log(f"  예수금: {available:,}원 | 단타 예산: {budget:,}원")
+
+    already_bought = set(orders.get("stocks", {}).keys()) if orders else set()
+    if not orders:
+        orders = {
+            "date"      : datetime.now().strftime("%Y-%m-%d"),
+            "buy_done"  : False,
+            "sell_done" : False,
+            "daily_pnl" : 0,
+            "stocks"    : {},
+        }
+
+    targets    = [c for c in candidates
+                  if c["ticker"] not in already_bought][:MAX_STOCKS]
+    per_budget = min(MAX_PER_STOCK, budget // max(len(targets), 1))
+    log(f"  매수 대상: {len(targets)}종목 × {per_budget:,}원")
+
+    success_cnt = len(already_bought)
+    for c in targets:
+        ticker = c["ticker"]
+        name   = c["name"]
+
+        if len(orders["stocks"]) >= MAX_STOCKS:
+            log(f"  최대 보유 종목 수 도달 ({MAX_STOCKS}개) — 중단")
+            break
+
+        price = get_open_price(ticker)
+        if price == 0:
+            log(f"  [{ticker}] 가격 조회 실패 — 건너뜀")
+            continue
+
+        # 매수 직전 상한가 재확인 (전일 대비 +25% 이상 제외)
+        prev_close_chk = get_prev_close(ticker)
+        if prev_close_chk > 0:
+            live_rate = (price - prev_close_chk) / prev_close_chk * 100
+            if live_rate >= 25.0:
+                log(f"  [{ticker}] 전일대비 +{live_rate:.1f}% 상한가 근접 "
+                    f"→ 매수 제외")
+                continue
+
+        # 주가가 종목당 예산 초과 시 예산을 유연하게 늘려 1주 매수
+        # 단, 전체 예수금(available) 초과 금지
+        use_budget = per_budget
+        qty        = int(use_budget * 0.90 / price)
+        if qty == 0:
+            # 1주 매수에 필요한 금액
+            need = int(price * 1.01)  # 수수료 여유 1%
+            if need <= available:
+                use_budget = need
+                qty        = 1
+                log(f"  [{ticker}] 주가({price:,}원) > 종목예산({per_budget:,}원) "
+                    f"→ 예산 {use_budget:,}원으로 조정하여 1주 매수")
+            else:
+                log(f"  [{ticker}] 예수금 부족 (필요:{need:,}원 / 가용:{available:,}원) — 건너뜀")
+                continue
+
+        log(f"  [{ticker}] {name} 매수 시도 — "
+            f"{qty}주 × {price:,}원 = {qty*price:,}원")
+
+        result = {"success": False, "msg": ""}
+        for attempt in range(3):
+            result = place_order(ticker, qty, "buy")
+            if result["success"]:
+                break
+            log(f"  재시도 ({attempt+1}/3): {result['msg']}")
+            time.sleep(2)
+
+        if result["success"]:
+            actual_price = get_actual_buy_price(
+                ticker, result["order_no"], price
+            )
+            if actual_price != price:
+                log(f"  💡 [{ticker}] 체결가 보정: "
+                    f"{price:,}원 → {actual_price:,}원")
+
+            orders["stocks"][ticker] = {
+                "name"      : name,
+                "qty"       : qty,
+                "buy_price" : actual_price,
+                "half_sold" : False,
+                "trailing_on": False,
+                "high_price": actual_price,
+                "order_no"  : result["order_no"],
+                "chg_rate"  : c.get("chg_rate", 0),
+            }
+            success_cnt += 1
+            save_orders(orders)
+            save_trade_db(orders["date"], ticker, name, "BUY", actual_price, qty,
+                          reason="대장주 단타 매수")
+            log(f"  ✅ {name}({ticker}) 매수 완료 — "
+                f"체결가:{actual_price:,}원 | 주문번호: {result['order_no']}")
+        else:
+            log(f"  ❌ {name}({ticker}) 매수 실패: {result['msg']}")
+        time.sleep(0.5)
+
+    orders["buy_done"] = (success_cnt > 0)
+    save_orders(orders)
+
+    if orders["stocks"]:
+        send_kakao_msg(
+            f"📈 단타 매수 완료 ({datetime.now().strftime('%H:%M')})\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n" +
+            "\n".join(
+                f"  · {v['name']}({k}) {v['qty']}주 @ {v['buy_price']:,}원"
+                for k, v in orders["stocks"].items()
+            ) +
+            f"\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"목표: +3%/+5% 분할매도 | 손절: -2%\n"
+            f"시간손절: {TIME_STOP_HOUR}:{TIME_STOP_MIN:02d}"
+        )
+
+
+def get_actual_buy_price(ticker: str, order_no: str, fallback_price: int) -> int:
+    """
+    매수 체결 후 실제 체결가 조회
+    잔고 avg_price로 보정, 실패 시 fallback_price 반환
+    """
+    for attempt in range(5):
+        try:
+            time.sleep(1)  # 체결 완료 대기
+            balance = get_balance(max_retry=3)
+            if balance and ticker in balance:
+                actual = balance[ticker]["avg_price"]
+                if actual > 0:
+                    return actual
+        except Exception as e:
+            log(f"  [경고] 체결가 조회 실패 ({attempt+1}/5): {e}")
+        time.sleep(1)
+    log(f"  [경고] 체결가 확인 실패 → 조회가({fallback_price:,}원) 사용")
+    return fallback_price
+
+
+def do_scan_and_buy(orders: dict) -> dict:
+    """
+    상시 스캔 후 빈 슬롯에 즉시 매수
+    - 이미 보유 중인 종목 제외
+    - 오늘 이미 거래했던 종목 제외 (재진입 방지)
+    - 단, 후보가 모두 traded에 막혀 매수 불가 시 traded 초기화 후 재시도
+    """
+    now = datetime.now()
+    hm  = now.hour * 100 + now.minute
+
+    # 09:00 ~ 15:10 사이에만 신규 매수
+    if hm < 900 or hm >= 1510:
+        return orders
+
+    # 슬롯 여유 확인
+    cur_stocks = len(orders.get("stocks", {}))
+    if cur_stocks >= MAX_STOCKS:
+        log(f"  슬롯 만석 ({cur_stocks}/{MAX_STOCKS}) — 스캔 생략")
+        return orders
+
+    # 일일 손실 한도 도달 시 신규 매수 금지
+    if orders.get("daily_pnl", 0) <= -DAILY_LOSS_LIMIT:
+        log("  일일 손실 한도 — 신규 매수 금지")
+        return orders
+
+    log(f"  🔍 상시 스캔 실행 ({now.strftime('%H:%M')}) "
+        f"— 빈 슬롯: {MAX_STOCKS - cur_stocks}개")
+
+    scanner    = DantaScanner()
+    candidates = scanner.scan()
+    if not candidates:
+        log("  후보 없음")
+        return orders
+
+    # 오늘 이미 거래한 종목 + 매매불가 블랙리스트 제외
+    traded_today = set(orders.get("traded_tickers", []))
+    blacklist    = set(orders.get("blacklist", []))
+    holding      = set(orders.get("stocks", {}).keys())
+    exclude      = traded_today | holding | blacklist
+
+    if blacklist:
+        log(f"  🚫 블랙리스트 {len(blacklist)}개 제외: {', '.join(blacklist)}")
+
+    # 후보가 모두 traded에 막혀있으면 traded 초기화 후 재시도 허용
+    # (단, blacklist는 초기화하지 않음)
+    if candidates:
+        candidate_tickers = set(c["ticker"] for c in candidates)
+        available_new = candidate_tickers - holding - blacklist
+        all_blocked   = available_new.issubset(traded_today)
+        if all_blocked and available_new:
+            log(f"  ⚠️  모든 후보가 기매매로 막힘 → traded_tickers 초기화")
+            traded_today = set()
+            orders["traded_tickers"] = []
+            exclude = holding | blacklist  # 보유중 + 블랙리스트만 유지
+
+    fee_rate = CONFIG.get("FEE_RATE", 0.00015)
+    today    = now.strftime("%Y-%m-%d")
+
+    for c in candidates:
+        ticker = c["ticker"]
+
+        if len(orders["stocks"]) >= MAX_STOCKS:
+            break
+        if ticker in exclude:
+            log(f"  [{ticker}] 제외 (보유중or기매매)")
+            continue
+
+        price = get_open_price(ticker)
+        if price == 0:
+            continue
+
+        # 매수 직전 상한가 재확인
+        prev_close_chk = get_prev_close(ticker)
+        if prev_close_chk > 0:
+            live_rate = (price - prev_close_chk) / prev_close_chk * 100
+            if live_rate >= 25.0:
+                log(f"  [{ticker}] 전일대비 +{live_rate:.1f}% 상한가 근접 "
+                    f"→ 매수 제외")
+                # 블랙리스트에 추가
+                blacklist = set(orders.get("blacklist", []))
+                blacklist.add(ticker)
+                orders["blacklist"] = list(blacklist)
+                save_orders(orders)
+                continue
+
+        # 예수금 기반 예산 계산
+        available  = get_available_cash()
+        budget     = min(MAX_PER_STOCK, available)
+        qty        = int(budget * 0.90 / price)
+        use_budget = budget
+        if qty == 0:
+            # 주가가 종목당 예산 초과 시 1주 매수 시도
+            need = int(price * 1.01)  # 수수료 여유 1%
+            if need <= available:
+                use_budget = need
+                qty        = 1
+                log(f"  [{ticker}] 주가({price:,}원) > 종목예산({budget:,}원) "
+                    f"→ 예산 {use_budget:,}원으로 조정하여 1주 매수")
+            else:
+                log(f"  [{ticker}] 예수금 부족 (필요:{need:,}원 / 가용:{available:,}원) — 건너뜀")
+                continue
+
+        log(f"  [{ticker}] {c['name']} [{c.get('grade','?')}등급] "
+            f"신규 매수 시도 — {qty}주 × {price:,}원")
+
+        result = {"success": False, "msg": ""}
+        for attempt in range(3):
+            result = place_order(ticker, qty, "buy")
+            if result["success"]:
+                break
+            # 매매불가 종목은 재시도 없이 즉시 건너뜀
+            if "매매불가" in result["msg"] or "주문처리가 안되었습니다" in result["msg"]:
+                log(f"  ⚠️  [{ticker}] 매매불가 종목 — 즉시 건너뜀")
+                break
+            log(f"  재시도 ({attempt+1}/3): {result['msg']}")
+            time.sleep(2)
+
+        if result["success"]:
+            # 실제 체결가 조회 (시장가 주문 특성상 조회가와 다를 수 있음)
+            actual_price = get_actual_buy_price(
+                ticker, result["order_no"], price
+            )
+            if actual_price != price:
+                log(f"  💡 [{ticker}] 체결가 보정: "
+                    f"{price:,}원 → {actual_price:,}원")
+
+            prev_close = get_prev_close(ticker)
+            orders["stocks"][ticker] = {
+                "name"        : c["name"],
+                "qty"         : qty,
+                "buy_price"   : actual_price,
+                "half_sold"   : False,
+                "trailing_on" : False,
+                "high_price"  : actual_price,
+                "prev_close"  : prev_close,   # 전일 종가 (상한가 기준)
+                "order_no"    : result["order_no"],
+                "chg_rate"    : c.get("chg_rate", 0),
+                "grade"       : c.get("grade", "?"),
+                "buy_time"    : now.strftime("%H:%M"),
+            }
+            # 매수 성공 → traded_tickers에 추가 (당일 재진입 방지)
+            traded_today.add(ticker)
+            orders["traded_tickers"] = list(traded_today)
+            orders["buy_done"] = True
+            save_orders(orders)
+            save_trade_db(today, ticker, c["name"], "BUY", actual_price, qty,
+                          reason=f"상시스캔 [{c.get('grade','?')}] {now.strftime('%H:%M')}")
+            log(f"  ✅ {c['name']}({ticker}) 매수 완료 — "
+                f"체결가:{actual_price:,}원 | 주문번호: {result['order_no']}")
+        elif "매매불가" in result["msg"] or "주문처리가 안되었습니다" in result["msg"]:
+            # 매매불가 → 당일 blacklist 등록 (스캔에서 완전 제외)
+            blacklist = set(orders.get("blacklist", []))
+            blacklist.add(ticker)
+            orders["blacklist"] = list(blacklist)
+            save_orders(orders)
+            log(f"  🚫 {c['name']}({ticker}) 매매불가 → 당일 블랙리스트 등록")
+        else:
+            # 기타 실패 → traded에 추가 (오늘 재시도 금지)
+            traded_today.add(ticker)
+            orders["traded_tickers"] = list(traded_today)
+            save_orders(orders)
+            log(f"  ❌ {c['name']}({ticker}) 매수 실패 — 오늘 재시도 금지: {result['msg']}")
+        time.sleep(0.5)
+
+    return orders
+
+
+def sync_balance_to_orders(orders: dict) -> dict:
+    """
+    실제 잔고와 orders 동기화
+    - 실제 잔고에 있는데 orders에 없는 종목 → orders에 추가
+    - orders에 있는데 실제 잔고에 없는 종목 → orders에서 제거 (유령)
+    """
+    balance = get_balance(max_retry=3)
+    if not balance:
+        return orders
+
+    if "stocks" not in orders:
+        orders["stocks"] = {}
+
+    # 실제 잔고에 있는데 orders에 없는 종목 추가
+    for ticker, b in balance.items():
+        if ticker not in orders["stocks"]:
+            log(f"  🔄 [{ticker}] {b['name']} 잔고 동기화 — orders에 추가")
+            orders["stocks"][ticker] = {
+                "name"        : b["name"],
+                "qty"         : b["qty"],
+                "buy_price"   : b["avg_price"],
+                "half_sold"   : False,
+                "trailing_on" : False,
+                "high_price"  : b["avg_price"],
+                "order_no"    : "",
+                "grade"       : "?",
+                "buy_time"    : "00:00",
+            }
+
+    # orders에 있는데 실제 잔고에 없는 종목 제거 (유령 포지션)
+    for ticker in list(orders["stocks"].keys()):
+        if ticker not in balance:
+            log(f"  🗑️  [{ticker}] 유령 포지션 제거 (실제 잔고 없음)")
+            del orders["stocks"][ticker]
+
+    save_orders(orders)
+    return orders
+
+
+def do_monitor_positions_only(orders: dict = None):
+    """
+    포지션 손익만 체크 (30초마다 실행 — 스캔 없음)
+    목표가/손절/시간손절만 처리, 신규 매수 없음
+    """
+    if orders is None:
+        orders = load_orders()
+    if not orders or not orders.get("stocks"):
+        return
+
+    now       = datetime.now()
+    time_stop = (now.hour > TIME_STOP_HOUR or
+                 (now.hour == TIME_STOP_HOUR and now.minute >= TIME_STOP_MIN))
+    today     = now.strftime("%Y-%m-%d")
+    daily_pnl = orders.get("daily_pnl", 0)
+    fee_rate  = CONFIG.get("FEE_RATE", 0.00015)
+    tax_rate  = CONFIG.get("TAX_RATE", 0.0018)
+
+    for ticker, pos in list(orders.get("stocks", {}).items()):
+        price = get_price(ticker)
+        if price == 0:
+            continue
+
+        buy_price = pos["buy_price"]
+        qty       = pos["qty"]
+        rate      = (price - buy_price) / buy_price
+
+        sell_qty    = 0
+        sell_reason = ""
+
+        # 고점 갱신
+        if price > pos.get("high_price", buy_price):
+            orders["stocks"][ticker]["high_price"] = price
+            pos["high_price"] = price
+
+        high_price  = pos.get("high_price", buy_price)
+        trailing_on = pos.get("trailing_on", False)
+        trail_rate  = (price - high_price) / high_price if high_price > 0 else 0
+
+        half_sold = pos.get("half_sold", False)
+
+        # 전일 종가 기준 상한가 체크 (+29% 이상)
+        prev_close   = pos.get("prev_close", 0)
+        prev_rate    = ((price - prev_close) / prev_close
+                        if prev_close > 0 else 0)
+        is_uplimit   = (prev_rate >= TARGET_UPLIMIT or
+                        rate >= TARGET_UPLIMIT)
+
+        if is_uplimit:
+            # 전일 종가 대비 +29% 또는 매수가 대비 +29% → 즉시 전량 익절
+            base_str = (f"전일대비+{prev_rate*100:.1f}%" if prev_close > 0
+                        else f"매수대비+{rate*100:.1f}%")
+            sell_qty    = qty
+            sell_reason = f"상한가근접 {base_str} 즉시익절"
+            log(f"  🔔 [{ticker}] 상한가 근접 ({base_str}) → 즉시 전량 익절")
+
+        elif not half_sold and rate >= TARGET_1:
+            # 1차 목표 +3% → 50% 확정 매도 (아직 절반 안 팔았을 때만)
+            sell_qty    = max(1, qty // 2)
+            sell_reason = f"1차목표 +{rate*100:.1f}%"
+
+        elif half_sold and not trailing_on and rate >= TARGET_TRAIL:
+            # 절반 팔고 난 후 +15% 이상 → 트레일링 시작 (전량 매도 안 함)
+            orders["stocks"][ticker]["trailing_on"] = True
+            pos["trailing_on"] = True
+            log(f"  🚀 [{ticker}] +{rate*100:.1f}% 급등 → "
+                f"트레일링 스탑 시작 "
+                f"(고점:{high_price:,}원 기준 -{abs(TRAILING_STOP)*100:.0f}%)")
+
+        elif trailing_on and trail_rate <= TRAILING_STOP:
+            # 트레일링 스탑 발동 → 나머지 전량 매도
+            sell_qty    = qty
+            sell_reason = (f"트레일링 고점대비{trail_rate*100:.1f}% "
+                           f"(고점:{high_price:,}→현재:{price:,})")
+
+        elif half_sold and not trailing_on and rate >= TARGET_2:
+            # 절반 팔고 난 후 +5%~+14.9% → 나머지 전량 매도 (확정)
+            sell_qty    = qty
+            sell_reason = f"2차목표 +{rate*100:.1f}%"
+
+        elif not trailing_on and rate <= STOP_LOSS:
+            # 트레일링 미시작 상태에서만 손절 (-2%)
+            sell_qty    = qty
+            sell_reason = f"손절 {rate*100:.1f}%"
+
+        elif time_stop:
+            sell_qty    = qty
+            sell_reason = f"시간손절 {now.strftime('%H:%M')}"
+
+        if sell_qty > 0:
+            log(f"  ⚡ [{ticker}] {pos['name']} {rate*100:+.2f}% → {sell_reason}")
+            result = {"success": False, "msg": ""}
+            for attempt in range(3):
+                result = place_order(ticker, sell_qty, "sell")
+                if result["success"]:
+                    break
+                if "잔고내역이 없습니다" in result["msg"]:
+                    log(f"  🗑️  [{ticker}] 유령 포지션 제거")
+                    if ticker in orders["stocks"]:
+                        del orders["stocks"][ticker]
+                    save_orders(orders)
+                    result["success"] = True
+                    break
+                if "매매불가" in result["msg"]:
+                    log(f"  ⚠️  [{ticker}] 매매불가 → 포지션 강제 제거")
+                    if ticker in orders["stocks"]:
+                        del orders["stocks"][ticker]
+                    save_orders(orders)
+                    result["success"] = True
+                    break
+                time.sleep(1)
+
+            if result["success"] and ticker in orders["stocks"]:
+                fee      = int(price * sell_qty * fee_rate)
+                tax      = int(price * sell_qty * tax_rate)
+                pnl      = (price - buy_price) * sell_qty - fee - tax
+                pnl_rate = (price - buy_price) / buy_price * 100
+                daily_pnl           += pnl
+                orders["daily_pnl"]  = daily_pnl
+
+                save_trade_db(today, ticker, pos["name"], "SELL",
+                              price, sell_qty, fee, tax, pnl, pnl_rate,
+                              sell_reason)
+                log(f"  ✅ [{ticker}] {sell_qty}주 매도 | "
+                    f"손익: {pnl:+,}원 ({pnl_rate:+.2f}%) | {sell_reason}")
+
+                if sell_qty >= qty:
+                    del orders["stocks"][ticker]
+                else:
+                    orders["stocks"][ticker]["qty"]      -= sell_qty
+                    orders["stocks"][ticker]["half_sold"] = True
+
+                save_orders(orders)
+                send_kakao_msg(
+                    f"{'✅' if pnl>=0 else '❌'} 단타 매도 "
+                    f"({now.strftime('%H:%M')})\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"종목: {pos['name']}({ticker})\n"
+                    f"수량: {sell_qty}주 | 가격: {price:,}원\n"
+                    f"손익: {pnl:+,}원 ({pnl_rate:+.2f}%)\n"
+                    f"사유: {sell_reason}\n"
+                    f"당일 누적: {daily_pnl:+,}원"
+                )
+        time.sleep(0.3)
+
+    save_orders(orders)
+
+
+def do_monitor():
+    """
+    포지션 모니터링 + 상시 스캔 매수
+    - 보유 종목 목표가/손절/시간손절 체크
+    - 빈 슬롯 있으면 즉시 스캔 후 신규 매수
+    """
+    orders = load_orders()
+    if not orders:
+        orders = {
+            "date"           : datetime.now().strftime("%Y-%m-%d"),
+            "buy_done"       : False,
+            "sell_done"      : False,
+            "daily_pnl"      : 0,
+            "stocks"         : {},
+            "traded_tickers" : [],
+        }
+
+    now       = datetime.now()
+    time_stop = (now.hour > TIME_STOP_HOUR or
+                 (now.hour == TIME_STOP_HOUR and now.minute >= TIME_STOP_MIN))
+    today     = now.strftime("%Y-%m-%d")
+    daily_pnl = orders.get("daily_pnl", 0)
+    fee_rate  = CONFIG.get("FEE_RATE", 0.00015)
+    tax_rate  = CONFIG.get("TAX_RATE", 0.0018)
+
+    # 일일 손실 한도 초과 → 전량 청산
+    if daily_pnl <= -DAILY_LOSS_LIMIT:
+        log(f"  ⚠️  일일 손실 한도 도달 ({daily_pnl:,}원) → 전량 청산")
+        do_sell_all(orders, reason="일일손실한도")
+        return
+
+    # ── 보유 포지션 손익 체크 ──
+    for ticker, pos in list(orders.get("stocks", {}).items()):
+        price = get_price(ticker)
+        if price == 0:
+            continue
+
+        buy_price = pos["buy_price"]
+        qty       = pos["qty"]
+        rate      = (price - buy_price) / buy_price
+        held_min  = int((now - datetime.strptime(
+                         f"{today} {pos.get('buy_time', '09:00')}",
+                         "%Y-%m-%d %H:%M")).total_seconds() / 60)
+
+        log(f"  [{ticker}] {pos['name']} [{pos.get('grade','?')}] | "
+            f"매수:{buy_price:,} 현재:{price:,} "
+            f"({rate*100:+.2f}%) 보유{held_min}분")
+
+        sell_qty    = 0
+        sell_reason = ""
+
+        # 고점 갱신
+        if price > pos.get("high_price", buy_price):
+            orders["stocks"][ticker]["high_price"] = price
+            pos["high_price"] = price
+
+        high_price  = pos.get("high_price", buy_price)
+        trailing_on = pos.get("trailing_on", False)
+        trail_rate  = (price - high_price) / high_price if high_price > 0 else 0
+
+        half_sold = pos.get("half_sold", False)
+
+        # 전일 종가 기준 상한가 체크 (+29% 이상)
+        prev_close   = pos.get("prev_close", 0)
+        prev_rate    = ((price - prev_close) / prev_close
+                        if prev_close > 0 else 0)
+        is_uplimit   = (prev_rate >= TARGET_UPLIMIT or
+                        rate >= TARGET_UPLIMIT)
+
+        if is_uplimit:
+            # 전일 종가 대비 +29% 또는 매수가 대비 +29% → 즉시 전량 익절
+            base_str = (f"전일대비+{prev_rate*100:.1f}%" if prev_close > 0
+                        else f"매수대비+{rate*100:.1f}%")
+            sell_qty    = qty
+            sell_reason = f"상한가근접 {base_str} 즉시익절"
+            log(f"  🔔 [{ticker}] 상한가 근접 ({base_str}) → 즉시 전량 익절")
+
+        elif not half_sold and rate >= TARGET_1:
+            # 1차 목표 +3% → 50% 확정 매도 (아직 절반 안 팔았을 때만)
+            sell_qty    = max(1, qty // 2)
+            sell_reason = f"1차목표 +{rate*100:.1f}%"
+
+        elif half_sold and not trailing_on and rate >= TARGET_TRAIL:
+            # 절반 팔고 난 후 +15% 이상 → 트레일링 시작 (전량 매도 안 함)
+            orders["stocks"][ticker]["trailing_on"] = True
+            pos["trailing_on"] = True
+            log(f"  🚀 [{ticker}] +{rate*100:.1f}% 급등 → "
+                f"트레일링 스탑 시작 "
+                f"(고점:{high_price:,}원 기준 -{abs(TRAILING_STOP)*100:.0f}%)")
+
+        elif trailing_on and trail_rate <= TRAILING_STOP:
+            # 트레일링 스탑 발동 → 나머지 전량 매도
+            sell_qty    = qty
+            sell_reason = (f"트레일링 고점대비{trail_rate*100:.1f}% "
+                           f"(고점:{high_price:,}→현재:{price:,})")
+
+        elif half_sold and not trailing_on and rate >= TARGET_2:
+            # 절반 팔고 난 후 +5%~+14.9% → 나머지 전량 매도 (확정)
+            sell_qty    = qty
+            sell_reason = f"2차목표 +{rate*100:.1f}%"
+
+        elif not trailing_on and rate <= STOP_LOSS:
+            # 트레일링 미시작 상태에서만 손절 (-2%)
+            sell_qty    = qty
+            sell_reason = f"손절 {rate*100:.1f}%"
+
+        elif time_stop:
+            sell_qty    = qty
+            sell_reason = f"시간손절 {now.strftime('%H:%M')}"
+
+        if sell_qty > 0:
+            result = {"success": False, "msg": ""}
+            for attempt in range(3):
+                result = place_order(ticker, sell_qty, "sell")
+                if result["success"]:
+                    break
+                log(f"  재시도 ({attempt+1}/3): {result['msg']}")
+                time.sleep(2)
+
+            if result["success"]:
+                fee      = int(price * sell_qty * fee_rate)
+                tax      = int(price * sell_qty * tax_rate)
+                pnl      = (price - buy_price) * sell_qty - fee - tax
+                pnl_rate = (price - buy_price) / buy_price * 100
+                daily_pnl           += pnl
+                orders["daily_pnl"]  = daily_pnl
+
+                save_trade_db(today, ticker, pos["name"], "SELL",
+                              price, sell_qty, fee, tax, pnl, pnl_rate,
+                              sell_reason)
+                log(f"  ✅ [{ticker}] {sell_qty}주 매도 | "
+                    f"손익: {pnl:+,}원 ({pnl_rate:+.2f}%) | {sell_reason}")
+
+                if sell_qty >= qty:
+                    del orders["stocks"][ticker]
+                else:
+                    orders["stocks"][ticker]["qty"]      -= sell_qty
+                    orders["stocks"][ticker]["half_sold"] = True
+
+                save_orders(orders)
+                send_kakao_msg(
+                    f"{'✅' if pnl>=0 else '❌'} 단타 매도 "
+                    f"({now.strftime('%H:%M')})\n"
+                    f"━━━━━━━━━━━━━━━━━━━━\n"
+                    f"종목: {pos['name']}({ticker})\n"
+                    f"수량: {sell_qty}주 | 가격: {price:,}원\n"
+                    f"손익: {pnl:+,}원 ({pnl_rate:+.2f}%)\n"
+                    f"사유: {sell_reason}\n"
+                    f"당일 누적: {daily_pnl:+,}원 | "
+                    f"슬롯: {len(orders['stocks'])}/{MAX_STOCKS}"
+                )
+            else:
+                msg = result["msg"]
+                log(f"  ❌ [{ticker}] 매도 실패: {msg}")
+                # 잔고 없음 = 미체결 또는 유령 포지션 → orders에서 제거
+                if "잔고내역이 없습니다" in msg:
+                    log(f"  🗑️  [{ticker}] 유령 포지션 제거 (실제 미보유)")
+                    del orders["stocks"][ticker]
+                    save_orders(orders)
+        time.sleep(0.5)
+
+    save_orders(orders)
+
+    # ── 빈 슬롯 있으면 즉시 상시 스캔 + 신규 매수 ──
+    if len(orders.get("stocks", {})) < MAX_STOCKS:
+        orders = do_scan_and_buy(orders)
+
+    save_orders(orders)
+
+
+
+def do_sell_all(orders: dict = None, reason: str = "수동전량매도"):
+    if orders is None:
+        orders = load_orders()
+    if not orders.get("stocks"):
+        log("  보유 포지션 없음")
+        return
+
+    log(f"\n  전체 청산 시작 — 사유: {reason}")
+    today    = datetime.now().strftime("%Y-%m-%d")
+    fee_rate = CONFIG.get("FEE_RATE", 0.00015)
+    tax_rate = CONFIG.get("TAX_RATE", 0.0018)
+
+    for ticker, pos in list(orders["stocks"].items()):
+        price = get_price(ticker) or pos["buy_price"]
+        qty   = pos["qty"]
+
+        result = {"success": False, "msg": ""}
+        for attempt in range(3):
+            result = place_order(ticker, qty, "sell")
+            if result["success"]:
+                break
+            if "잔고내역이 없습니다" in result["msg"]:
+                result["success"] = True
+                break
+            time.sleep(2)
+
+        if result["success"]:
+            fee      = int(price * qty * fee_rate)
+            tax      = int(price * qty * tax_rate)
+            pnl      = (price - pos["buy_price"]) * qty - fee - tax
+            pnl_rate = (price - pos["buy_price"]) / pos["buy_price"] * 100
+            save_trade_db(today, ticker, pos["name"], "SELL",
+                          price, qty, fee, tax, pnl, pnl_rate, reason)
+            del orders["stocks"][ticker]
+            log(f"  ✅ {pos['name']}({ticker}) 청산 | "
+                f"손익: {pnl:+,}원 ({pnl_rate:+.2f}%)")
+        else:
+            log(f"  ❌ {pos['name']}({ticker}) 청산 실패: {result['msg']}")
+        time.sleep(0.5)
+
+    orders["sell_done"] = True
+    save_orders(orders)
+    update_daily_pnl_db(today)
+    log("  전체 청산 완료")
+
+
+def do_report():
+    log("\n" + "=" * 55)
+    log(f"  단타 결과 리포트 — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+
+    today   = datetime.now().strftime("%Y-%m-%d")
+    results = []
+
+    # DB에서 당일 SELL 이력 조회
+    if DB_AVAILABLE:
+        try:
+            conn = get_db()
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT ticker, stock_name, price, qty,
+                           pnl, pnl_rate, reason
+                    FROM danta_trades
+                    WHERE trade_date=%s AND side='SELL'
+                    ORDER BY created_at
+                """, (today,))
+                rows = cur.fetchall()
+            conn.close()
+            for r in rows:
+                results.append({
+                    "ticker"    : r["ticker"],
+                    "name"      : r["stock_name"],
+                    "sell_price": r["price"],
+                    "qty"       : r["qty"],
+                    "pnl"       : r["pnl"],
+                    "pnl_rate"  : r["pnl_rate"],
+                    "reason"    : r["reason"],
+                })
+        except Exception as e:
+            log(f"  [경고] DB 조회 실패: {e}")
+
+    # DB 실패 시 orders 파일 기반 대체
+    if not results:
+        orders = load_orders()
+        for ticker, pos in (orders.get("stocks") or {}).items():
+            price    = get_price(ticker) or pos["buy_price"]
+            pnl_rate = (price - pos["buy_price"]) / pos["buy_price"] * 100
+            results.append({
+                "ticker"    : ticker,
+                "name"      : pos["name"],
+                "sell_price": price,
+                "qty"       : pos["qty"],
+                "pnl"       : 0,
+                "pnl_rate"  : pnl_rate,
+                "reason"    : "미청산",
+            })
+
+    if not results:
+        log("  당일 매매 결과 없음")
+        return
+
+    total_pnl = sum(r["pnl"] for r in results)
+    total_amt = sum(r["sell_price"] * r["qty"] for r in results)
+    total_pct = total_pnl / total_amt * 100 if total_amt > 0 else 0
+    win_list  = [r for r in results if r["pnl"] >= 0]
+    lose_list = [r for r in results if r["pnl"] < 0]
+
+    sep = "  " + "─" * 70
+    log(f"\n  📊 단타 결과 [{today}]")
+    log(sep)
+    log(f"  {'종목':12} {'매도가':>10} {'수량':>6} "
+        f"{'손익':>12} {'수익률':>8} {'사유'}")
+    log(sep)
+    for r in results:
+        sign = "+" if r["pnl"] >= 0 else ""
+        log(f"  {r['name']:12} {r['sell_price']:>10,}원 "
+            f"{r['qty']:>5,}주 {sign}{r['pnl']:>10,}원 "
+            f"{sign}{r['pnl_rate']:>6.2f}%  {r['reason']}")
+    log(sep)
+    sign = "+" if total_pnl >= 0 else ""
+    log(f"  총 손익: {sign}{total_pnl:,}원 ({sign}{total_pct:.2f}%)")
+    log(f"  {len(results)}건 | 수익 {len(win_list)}건 | "
+        f"손실 {len(lose_list)}건 | "
+        f"승률 {len(win_list)/len(results)*100:.0f}%")
+
+    _send_report_email(results, today, total_pnl, total_pct,
+                       win_list, lose_list)
+
+    t_sign = "+" if total_pnl >= 0 else ""
+    lines  = [
+        f"🏁 [{today}] 단타 최종 결과",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"{'✅ 수익' if total_pnl>=0 else '❌ 손실'} "
+        f"{t_sign}{total_pnl:,}원 ({t_sign}{total_pct:.2f}%)",
+        f"승률: {len(win_list)}/{len(results)}",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for r in sorted(results, key=lambda x: x["pnl_rate"], reverse=True):
+        sign  = "+" if r["pnl"] >= 0 else ""
+        emoji = "✅" if r["pnl"] >= 0 else "❌"
+        lines.append(f"{emoji} {r['name']} {sign}{r['pnl_rate']:.1f}% "
+                     f"({sign}{r['pnl']:,}원)")
+    send_kakao_msg("\n".join(lines))
+    update_daily_pnl_db(today)
+
+
+def _send_report_email(results, date, total_pnl, total_pct,
+                       win_list, lose_list):
+    t_sign = "+" if total_pnl >= 0 else ""
+    t_clr  = "#27ae60" if total_pnl >= 0 else "#e74c3c"
+    cards  = ""
+    for r in sorted(results, key=lambda x: x["pnl_rate"], reverse=True):
+        is_win = r["pnl"] >= 0
+        bg     = "#f0fff4" if is_win else "#fff5f5"
+        clr    = "#27ae60" if is_win else "#e74c3c"
+        sign   = "+" if r["pnl"] >= 0 else ""
+        emoji  = "✅" if is_win else "❌"
+        cards += f"""
+<div style="border:1px solid #dee2e6;border-radius:10px;
+            margin-bottom:12px;overflow:hidden;background:{bg}">
+  <div style="padding:12px 18px;display:flex;align-items:center;
+              gap:10px;border-bottom:1px solid #f0f0f0">
+    <span style="font-size:22px">{emoji}</span>
+    <div style="flex:1">
+      <b style="font-size:15px">{r['name']}</b>
+      <span style="font-size:12px;color:#6c757d;background:#e9ecef;
+                   padding:1px 7px;border-radius:4px;margin-left:6px">
+        {r['ticker']}
+      </span>
+      <span style="font-size:11px;background:#e3f2fd;color:#1565c0;
+                   padding:1px 7px;border-radius:10px;margin-left:6px">
+        {r['reason']}
+      </span>
+    </div>
+    <div style="text-align:right">
+      <div style="font-size:24px;font-weight:bold;color:{clr}">
+        {sign}{r['pnl_rate']:.2f}%
+      </div>
+      <div style="font-size:13px;color:{clr}">{sign}{r['pnl']:,}원</div>
+    </div>
+  </div>
+  <div style="padding:10px 18px;font-size:12px;color:#6c757d;
+              display:flex;gap:16px;flex-wrap:wrap">
+    <span>매도가: <b>{r['sell_price']:,}원</b></span>
+    <span>수량: <b>{r['qty']:,}주</b></span>
+    <span>매도금액: <b>{r['sell_price']*r['qty']:,}원</b></span>
+  </div>
+</div>"""
+
+    html = f"""<!DOCTYPE html><html><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+</head><body style="font-family:'맑은 고딕',Arial,sans-serif;
+background:#f0f2f5;margin:0;padding:20px">
+<div style="max-width:820px;margin:auto;background:#fff;border-radius:14px;
+overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,.12)">
+  <div style="background:linear-gradient(135deg,#1a1a2e,#16213e);
+  color:#fff;padding:28px 34px">
+    <h1 style="margin:0;font-size:22px">📊 단타매매 결과</h1>
+    <p style="margin:8px 0 0;opacity:.8;font-size:13px">
+      {date} | 모의투자 계좌 | 예산 {DANTA_BUDGET:,}원
+    </p>
+  </div>
+  <div style="background:{'#f0fff4' if total_pnl>=0 else '#fff5f5'};
+  padding:24px 34px;border-bottom:3px solid {t_clr};text-align:center">
+    <div style="font-size:42px;font-weight:bold;color:{t_clr}">
+      {t_sign}{total_pnl:,}원</div>
+    <div style="font-size:24px;color:{t_clr};margin-top:4px">
+      {t_sign}{total_pct:.2f}%</div>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(4,1fr);
+  border-bottom:2px solid #dee2e6">
+    {''.join(
+      f'<div style="text-align:center;padding:16px 8px;border-right:1px solid #dee2e6">'
+      f'<div style="font-size:22px;font-weight:bold;color:{c}">{v}</div>'
+      f'<div style="font-size:11px;color:#6c757d;margin-top:4px">{l}</div></div>'
+      for l,v,c in [
+        ("매매건수", str(len(results)), "#1a1a2e"),
+        ("✅수익",   str(len(win_list)), "#27ae60"),
+        ("❌손실",   str(len(lose_list)),"#e74c3c"),
+        ("승률",
+         f"{len(win_list)/len(results)*100:.0f}%" if results else "0%",
+         "#27ae60" if len(win_list)>=len(lose_list) else "#e74c3c"),
+      ]
+    )}
+  </div>
+  <div style="padding:24px 34px">{cards}</div>
+  <div style="text-align:center;padding:16px;color:#6c757d;font-size:12px;
+  background:#f8f9fa">⚠️ 모의투자 결과이며 실제 투자 결과와 다를 수 있습니다.</div>
+</div></body></html>"""
+
+    msg = MIMEMultipart("alternative")
+    w   = len(win_list)
+    l   = len(lose_list)
+    msg["Subject"] = (f"[단타] {date} "
+                      f"{'✅수익' if total_pnl>=0 else '❌손실'} "
+                      f"{t_sign}{total_pnl:,}원 ({t_sign}{total_pct:.2f}%) "
+                      f"✅{w} ❌{l}")
+    msg["From"] = CONFIG["EMAIL_SENDER"]
+    msg["To"]   = CONFIG["EMAIL_RECEIVER"]
+    msg.attach(MIMEText(html, "html", "utf-8"))
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as srv:
+            srv.login(CONFIG["EMAIL_SENDER"], CONFIG["EMAIL_PASSWORD"])
+            receivers = [r.strip() for r in CONFIG["EMAIL_RECEIVER"].split(",")]
+            srv.sendmail(CONFIG["EMAIL_SENDER"], receivers, msg.as_string())
+        log("  ✅ 결과 이메일 발송 완료")
+    except Exception as e:
+        log(f"  [오류] 이메일 발송 실패: {e}")
+
+
+def do_status():
+    orders = load_orders()
+    if not orders.get("stocks"):
+        log("  보유 포지션 없음")
+        return
+    sep = "  " + "─" * 70
+    print(f"\n  📋 현재 단타 포지션 [{datetime.now().strftime('%H:%M:%S')}]")
+    print(sep)
+    print(f"  {'종목':12} {'매수가':>10} {'현재가':>10} "
+          f"{'수익률':>8} {'평가손익':>12} {'수량':>6}")
+    print(sep)
+    total_pnl = 0
+    for ticker, pos in orders["stocks"].items():
+        price     = get_price(ticker) or pos["buy_price"]
+        rate      = (price - pos["buy_price"]) / pos["buy_price"] * 100
+        pnl       = (price - pos["buy_price"]) * pos["qty"]
+        total_pnl += pnl
+        sign      = "+" if pnl >= 0 else ""
+        print(f"  {pos['name']:12} {pos['buy_price']:>10,}원 "
+              f"{price:>10,}원 {sign}{rate:>7.2f}% "
+              f"{sign}{pnl:>10,}원 {pos['qty']:>5,}주")
+        time.sleep(0.2)
+    print(sep)
+    sign = "+" if total_pnl >= 0 else ""
+    print(f"  평가손익 합계: {sign}{total_pnl:,}원")
+    print(f"  당일 누적 손익: {orders.get('daily_pnl', 0):+,}원")
+
+
+def wait_until_next_day():
+    """다음 평일 08:00 까지 대기"""
+    from datetime import timedelta
+    while True:
+        now      = datetime.now()
+        target   = now.replace(hour=8, minute=0, second=0, microsecond=0)
+        if now >= target:
+            target = target + timedelta(days=1)
+        while target.weekday() >= 5:
+            target = target + timedelta(days=1)
+        wait_sec = (target - now).total_seconds()
+        log(f"  💤 다음 매매일 대기: {target.strftime('%Y-%m-%d(%a) %H:%M')} "
+            f"까지 {wait_sec/3600:.1f}시간")
+        time.sleep(min(wait_sec, 3600))  # 최대 1시간마다 깨서 체크
+        if datetime.now() >= target and datetime.now().weekday() < 5:
+            break
+
+
+def do_run():
+    """
+    서비스 모드 — 매일 반복 순환매매
+    - 09:00~15:10: 5분마다 스캔 + 빈 슬롯 즉시 매수
+    - 보유 종목: 목표가/손절/시간손절 실시간 체크
+    - 청산 후 슬롯 비면 즉시 새 종목 매수 (순환)
+    - 15:20 전량 강제 청산 → 15:35 리포트
+    """
+    log("=" * 55)
+    log("  🚀 단타 순환매매 서비스 시작")
+    log(f"  예산: {DANTA_BUDGET:,}원 | 종목당: {MAX_PER_STOCK:,}원 | "
+        f"최대슬롯: {MAX_STOCKS}개")
+    log(f"  목표: +{TARGET_1*100:.0f}%/+{TARGET_2*100:.0f}% | "
+        f"손절: {STOP_LOSS*100:.0f}% | "
+        f"스캔주기: {SCAN_INTERVAL//60}분")
+    log("=" * 55)
+
+    while True:
+        now = datetime.now()
+
+        # 주말 스킵
+        if now.weekday() >= 5:
+            log(f"  주말 ({now.strftime('%A')}) — 평일까지 대기")
+            wait_until_next_day()
+            continue
+
+        log(f"\n  📅 오늘 매매 시작: {now.strftime('%Y-%m-%d (%a)')}")
+
+        # 당일 orders 초기화
+        orders = load_orders()
+        if not orders or orders.get("date") != now.strftime("%Y-%m-%d"):
+            orders = {
+                "date"           : now.strftime("%Y-%m-%d"),
+                "buy_done"       : False,
+                "sell_done"      : False,
+                "daily_pnl"      : 0,
+                "stocks"         : {},
+                "traded_tickers" : [],
+            }
+            save_orders(orders)
+
+        # 서비스 재시작 시 이미 리포트 발송했으면 재발송 방지
+        report_done  = orders.get("report_done", False)
+        last_scan_hm = 0   # 마지막 스캔 시각 (HHMM)
+
+        # ── 하루 루프 ──
+        while True:
+            now = datetime.now()
+            hm  = now.hour * 100 + now.minute
+
+            # 주말이면 하루루프 탈출 → 외부 루프에서 wait_until_next_day 호출
+            if now.weekday() >= 5:
+                log(f"  주말 감지 → 평일까지 대기")
+                break
+
+            # 08:00 이전 대기
+            if hm < 800:
+                log(f"  장 시작 대기... ({now.strftime('%H:%M:%S')})")
+                time.sleep(60)
+                continue
+
+            # 08:00~09:00 장전 스캔 (30분마다 반복)
+            if 800 <= hm < 900:
+                # 마지막 스캔으로부터 30분 이상 지났거나 첫 스캔이면 실행
+                if last_scan_hm == 0 or hm - last_scan_hm >= 30:
+                    log(f"  장전 스캔 실행 ({now.strftime('%H:%M')}) "
+                        f"— 매수 직전까지 후보 갱신")
+                    do_scan()
+                    last_scan_hm = hm
+                else:
+                    time.sleep(60)  # 1분마다 시각 체크
+                continue
+
+            # 09:00~15:10 순환매매 메인 루프
+            elif 900 <= hm < 1510:
+                orders = load_orders()
+
+                # 일일 손실 한도 초과 → 전량 청산 후 오늘 종료
+                if orders.get("daily_pnl", 0) <= -DAILY_LOSS_LIMIT:
+                    log(f"  ⚠️  일일 손실 한도 — 오늘 매매 중단")
+                    if orders.get("stocks"):
+                        do_sell_all(orders, reason="일일손실한도")
+                    break
+
+                # 보유 포지션 있으면 30초마다 손익 체크 (빠른 손절/익절)
+                orders = load_orders()
+                # 실제 잔고와 동기화 (5분마다)
+                if hm - last_scan_hm >= 5 or last_scan_hm == 0:
+                    orders = sync_balance_to_orders(orders)
+                if orders.get("stocks"):
+                    do_monitor_positions_only(orders)
+
+                # 5분마다 스캔 + 신규 매수
+                if hm - last_scan_hm >= 5 or last_scan_hm == 0:
+                    log(f"\n  ── {now.strftime('%H:%M')} 스캔 체크 ──")
+                    do_monitor()   # 스캔 + 신규 매수 포함
+                    last_scan_hm = hm
+
+                time.sleep(30)  # 30초마다 루프
+                continue
+
+            # 15:10~15:20 시간손절 (이미 do_monitor에서 처리되지만 보험)
+            elif 1510 <= hm < 1520:
+                orders = load_orders()
+                if orders.get("stocks"):
+                    log("  ⏰ 시간손절 실행")
+                    do_monitor()
+
+            # 15:20 강제 청산
+            elif hm >= 1520:
+                orders = load_orders()
+                if orders.get("stocks") and not orders.get("sell_done"):
+                    log("  🔔 장마감 강제 청산")
+                    do_sell_all(orders, reason="장마감 강제청산")
+
+            # 15:35 리포트 (강제청산 완료 여부와 무관하게 발송)
+            if hm >= 1535 and not report_done:
+                do_report()
+                report_done = True
+                orders = load_orders()
+                orders["report_done"] = True
+                save_orders(orders)
+                log(f"  ✅ {now.strftime('%Y-%m-%d')} 매매 완료!")
+                break
+
+            if hm >= 1600:
+                if not report_done:
+                    do_report()
+                    orders = load_orders()
+                    orders["report_done"] = True
+                    save_orders(orders)
+                break
+
+            time.sleep(30)
+
+        # 하루 끝 → 다음 평일 08:00 대기
+        wait_until_next_day()
+
+
+
+# ============================================================
+# 진입점
+# ============================================================
+if __name__ == "__main__":
+    init_db()
+
+    args = sys.argv[1:]
+    cmd  = args[0] if args else "help"
+
+    if   cmd == "scan"   : do_scan()
+    elif cmd == "buy"    : do_buy()
+    elif cmd == "monitor": do_monitor()
+    elif cmd == "sell"   :
+        orders = load_orders()
+        do_sell_all(orders, reason="수동전량매도")
+    elif cmd == "report" : do_report()
+    elif cmd == "status" : do_status()
+    elif cmd == "balance":
+        b = get_balance()
+        if b:
+            for t, s in b.items():
+                print(f"{s['name']}({t}): {s['qty']}주 "
+                      f"평균:{s['avg_price']:,}원 "
+                      f"현재:{s['current_price']:,}원 "
+                      f"평가손익:{s['eval_profit']:,}원")
+        else:
+            print("  잔고 없음")
+    elif cmd == "run":
+        try:
+            do_run()
+        except KeyboardInterrupt:
+            log("  사용자 중단 (Ctrl+C)")
+            orders = load_orders()
+            if orders.get("stocks"):
+                log("  포지션 강제 청산 중...")
+                do_sell_all(orders, reason="사용자중단")
+            do_report()
+    else:
+        print("""
+사용법:
+  ── 서비스 모드 (권장) ───────────────────────────────────
+  systemctl start kis_danta           ← 서비스 시작
+  systemctl stop kis_danta            ← 서비스 중지
+  systemctl restart kis_danta         ← 서비스 재시작
+  journalctl -u kis_danta -f          ← 실시간 로그
+
+  ── 수동 실행 ───────────────────────────────────────────
+  python3 kis_danta.py run            ← 직접 실행 (서비스 대체)
+
+  ── 조회 ─────────────────────────────────────────────────
+  python3 kis_danta.py status         ← 현재 포지션 + 실시간 손익
+  python3 kis_danta.py balance        ← 전체 잔고 조회
+  python3 kis_danta.py report         ← 당일 결과 리포트
+  python3 kis_danta.py sell           ← 수동 전량 청산
+        """)
